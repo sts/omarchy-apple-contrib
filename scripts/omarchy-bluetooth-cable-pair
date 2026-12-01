@@ -1,0 +1,177 @@
+#!/usr/bin/python3 -I
+# omarchy:summary=Pair an Apple Magic Keyboard or Magic Mouse over Bluetooth through its cable, like on macOS
+# omarchy:examples=omarchy bluetooth cable pair
+# omarchy:requires-sudo=true
+"""Run it and plug the keyboard's or mouse's cable in: it gets a Bluetooth
+pairing with this computer, the way macOS hands one over the cable. It writes
+the adapter address and a fresh link key into the device's HID feature report
+0x35 and stores the same key in BlueZ. Nothing stays active afterwards.
+
+The only thing taken from the device is its Bluetooth address, and only after
+you confirmed it; it must still match when the key is written.
+"""
+import configparser, fcntl, glob, os, re, secrets, signal, subprocess, sys, time
+
+ADDR_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+SERIAL_RE = re.compile(r"^[A-Za-z0-9]{1,32}$")
+WAIT_SECONDS = 120
+# USB product IDs of the Apple devices that take a pairing over their cable.
+DEVICES = {"029F": "Magic Keyboard", "0269": "Magic Mouse"}
+
+if os.geteuid() != 0:
+    os.execvp("sudo", ["sudo", "--", os.path.realpath(sys.argv[0]), *sys.argv[1:]])
+if len(sys.argv) != 1:
+    sys.exit("Usage: omarchy-bluetooth-cable-pair")
+
+# Ctrl-C quits quietly until the key is written; after that it waits for the
+# end, so the device and BlueZ never hold different keys.
+signal.signal(signal.SIGINT, lambda *_: (print(flush=True), os._exit(130)))
+
+
+def die(msg):
+    print(msg, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def ioc(nr, n):  # _IOC(_IOC_READ|_IOC_WRITE, 'H', nr, n)
+    return (3 << 30) | (n << 16) | (ord('H') << 8) | nr
+
+
+def get_feature(dev, rid, size=64):
+    buf = bytearray(size)
+    buf[0] = rid
+    with open(dev, 'rb+', buffering=0) as f:
+        n = fcntl.ioctl(f, ioc(0x07, size), buf, True)  # HIDIOCGFEATURE
+    return bytes(buf[:n])
+
+
+def set_feature(dev, data):
+    buf = bytearray(data)
+    with open(dev, 'rb+', buffering=0) as f:
+        fcntl.ioctl(f, ioc(0x06, len(buf)), buf, True)  # HIDIOCSFEATURE
+
+
+def usb_nodes():
+    """hidraw nodes of supported Apple devices on USB."""
+    nodes = []
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        hid = os.path.basename(os.path.realpath(f"{h}/device"))
+        if any(hid.startswith(f"0003:05AC:{pid}.") for pid in DEVICES):
+            nodes.append(os.path.basename(h))
+    return nodes
+
+
+def identify(node):
+    """(address, serial) if this node is the device's pairing interface, else None."""
+    hid = os.path.realpath(f"/sys/class/hidraw/{node}/device")
+    try:
+        r34 = get_feature(f"/dev/{node}", 0x34)
+        with open(os.path.join(hid, "..", "..", "serial")) as f:
+            serial = f.read().strip()
+    except OSError:
+        return None  # the other interfaces don't answer
+    if len(r34) < 10 or r34[0] != 0x34:
+        return None
+    addr = ":".join(f"{b:02X}" for b in r34[4:10])
+    if not ADDR_RE.match(addr) or not SERIAL_RE.match(serial):
+        die("The device reported an unexpected address or serial; not pairing.")
+    return addr, serial
+
+
+def find_device():
+    for node in usb_nodes():
+        found = identify(node)
+        if found:
+            return node, *found
+    return None
+
+
+def adapter_address():
+    out = subprocess.run(["bluetoothctl", "list"], capture_output=True, text=True).stdout
+    lines = out.splitlines()
+    for line in [l for l in lines if "[default]" in l] + lines:
+        m = re.match(r"Controller ([0-9A-F:]{17})\b", line)
+        if m and ADDR_RE.match(m.group(1)):
+            return m.group(1)
+    die("No Bluetooth controller found.")
+
+
+def store_bond(adapter, kbd, key):
+    # BlueZ keeps the key in the opposite byte order to the device. Keep the
+    # rest of BlueZ's own file (cached services) and replace only the key.
+    devdir = f"/var/lib/bluetooth/{adapter}/{kbd}"
+    os.makedirs(devdir, mode=0o700, exist_ok=True)
+    info = configparser.ConfigParser(interpolation=None, strict=False)
+    info.optionxform = str
+    info.read(f"{devdir}/info")
+    if not info.has_section("General"):
+        info.add_section("General")
+    info["General"]["SupportedTechnologies"] = "BR/EDR;"
+    info["General"]["Trusted"] = "true"
+    info["General"]["Blocked"] = "false"
+    info["LinkKey"] = {"Key": key[::-1].hex().upper(), "Type": "4", "PINLength": "0"}
+    tmp = f"{devdir}/info.tmp"
+    with open(tmp, "w") as out:
+        info.write(out, space_around_delimiters=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, f"{devdir}/info")
+
+
+if not usb_nodes():
+    print("Plug the cable into the Magic Keyboard or Magic Mouse…", flush=True)
+    for _ in range(WAIT_SECONDS):
+        time.sleep(1)
+        if usb_nodes():
+            time.sleep(1)  # let all of its interfaces appear
+            break
+    else:
+        die(f"Nothing plugged in after {WAIT_SECONDS}s.")
+
+found = find_device()
+if not found:
+    die("The device didn't answer; unplug it, plug it in again and rerun.")
+node, addr, serial = found
+kind = DEVICES[os.path.basename(os.path.realpath(f"/sys/class/hidraw/{node}/device"))[10:14]]
+
+adapter = adapter_address()
+print(f"Found {kind} {addr} (serial {serial})")
+
+# Which computer the device is paired with: its report 0x35 names that host's
+# adapter (the key itself reads back as zeros). Another system booted on this
+# machine, such as macOS, shares the adapter address, so BlueZ's stored key
+# is what says Linux holds the pairing.
+try:
+    host = ":".join(f"{b:02X}" for b in get_feature(f"/dev/{node}", 0x35)[3:9])
+except OSError:
+    host = ""
+has_key = os.path.exists(f"/var/lib/bluetooth/{adapter}/{addr}/info") and \
+    re.search(r"^Key=[0-9A-F]{32}$", open(f"/var/lib/bluetooth/{adapter}/{addr}/info").read(), re.M)
+if host == adapter and has_key:
+    question = "It is already paired with this mac. Repair?"
+elif host == adapter:
+    print("It is paired with this machine's Bluetooth adapter, but Linux holds no key for it (macOS paired it?).")
+    question = f"Pair this {kind} with Linux?"
+elif ADDR_RE.match(host) and host != "00:00:00:00:00:00":
+    print(f"It is currently paired with another computer ({host}); pairing here unpairs it there.")
+    question = f"Pair this {kind} with this computer?"
+else:
+    question = f"Pair this {kind} with this computer?"
+try:
+    answer = input(f"{question} [y/N] ")
+except EOFError:
+    answer = ""
+if not answer.strip().lower().startswith("y"):
+    sys.exit(1)
+
+# Still the same device on the same port as the one just confirmed?
+if identify(node) != (addr, serial):
+    die("The device changed while waiting; not pairing.")
+
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+key = secrets.token_bytes(16)
+set_feature(f"/dev/{node}", bytes([0x35, 0x01, 0x01]) + bytes.fromhex(adapter.replace(':', '')) + key)
+store_bond(adapter, addr, key)
+subprocess.run(["systemctl", "restart", "bluetooth"], check=True)  # bonds load only at startup
+
+print(f"Paired {addr} with {adapter}.")
+print("Unplug the cable to use it over Bluetooth.")
