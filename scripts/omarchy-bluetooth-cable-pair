@@ -5,7 +5,9 @@
 """Run it and plug the keyboard's or mouse's cable in: it gets a Bluetooth
 pairing with this computer, the way macOS hands one over the cable. It writes
 the adapter address and a fresh link key into the device's HID feature report
-0x35 and stores the same key in BlueZ. Nothing stays active afterwards.
+0x35 and stores the same key in BlueZ. A transient systemd unit, bound to the
+USB device and running nothing, connects it once when you unplug it, so BlueZ
+learns its services; then the unit is gone.
 
 The only thing taken from the device is its Bluetooth address, and only after
 you confirmed it; it must still match when the key is written.
@@ -16,7 +18,30 @@ ADDR_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 SERIAL_RE = re.compile(r"^[A-Za-z0-9]{1,32}$")
 WAIT_SECONDS = 120
 # USB product IDs of the Apple devices that take a pairing over their cable.
-DEVICES = {"029F": "Magic Keyboard", "0269": "Magic Mouse"}
+DEVICES = {"029F": "Magic Keyboard", "026C": "Magic Keyboard", "0269": "Magic Mouse"}
+
+
+
+def connected(addr):
+    info = subprocess.run(["bluetoothctl", "info", addr], capture_output=True, text=True).stdout
+    return re.search(r"^\s*Connected: yes$", info, re.M) is not None
+
+
+# The unit's stop command: systemd runs it when the USB device it is bound to
+# disappears (or at logout). Connect only if the device is really gone.
+if len(sys.argv) == 4 and sys.argv[1] == "--connect-after-unplug":
+    path, addr = sys.argv[2], sys.argv[3]
+    if not ADDR_RE.match(addr) or not path.startswith("/sys/devices/") or os.path.exists(path):
+        sys.exit(0)
+    for _ in range(5):
+        if connected(addr):
+            break
+        try:
+            subprocess.run(["bluetoothctl", "connect", addr], capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1)
+    sys.exit(0)
 
 if os.geteuid() != 0:
     os.execvp("sudo", ["sudo", "--", os.path.realpath(sys.argv[0]), *sys.argv[1:]])
@@ -86,6 +111,30 @@ def find_device():
     return None
 
 
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def device_name(node):
+    """The name the device reports, for display only (never written anywhere)."""
+    try:
+        raw = get_feature(f"/dev/{node}", 0x34, 128)[13:].split(b"\0")[0]
+    except OSError:
+        return ""
+    return "".join(c for c in raw.decode("utf-8", "replace") if c.isprintable())[:64].strip()
+
+
+def battery(hid):
+    """'battery 82%, charging' from the kernel's power_supply for this device."""
+    for ps in glob.glob(f"{hid}/power_supply/*"):
+        try:
+            pct = int(open(f"{ps}/capacity").read())
+            status = open(f"{ps}/status").read().strip().lower()
+        except (OSError, ValueError):
+            continue
+        return f"battery {pct}%" + (f", {status}" if status in ("charging", "full") else "")
+    return ""
+
+
 def adapter_address():
     out = subprocess.run(["bluetoothctl", "list"], capture_output=True, text=True).stdout
     lines = out.splitlines()
@@ -133,8 +182,10 @@ if not found:
 node, addr, serial = found
 kind = DEVICES[os.path.basename(os.path.realpath(f"/sys/class/hidraw/{node}/device"))[10:14]]
 
+hid = os.path.realpath(f"/sys/class/hidraw/{node}/device")
 adapter = adapter_address()
-print(f"Found {kind} {addr} (serial {serial})")
+details = ", ".join(x for x in (addr, battery(hid)) if x)
+print(f"Found {device_name(node) or kind} ({details})")
 
 # Which computer the device is paired with: its report 0x35 names that host's
 # adapter (the key itself reads back as zeros). Another system booted on this
@@ -147,9 +198,9 @@ except OSError:
 has_key = os.path.exists(f"/var/lib/bluetooth/{adapter}/{addr}/info") and \
     re.search(r"^Key=[0-9A-F]{32}$", open(f"/var/lib/bluetooth/{adapter}/{addr}/info").read(), re.M)
 if host == adapter and has_key:
-    question = "It is already paired with this mac. Repair?"
+    question = "It is already paired with this computer. Repair?"
 elif host == adapter:
-    print("It is paired with this machine's Bluetooth adapter, but Linux holds no key for it (macOS paired it?).")
+    print("It remembers this computer, but Linux has no key for it (removed here, or paired from macOS).")
     question = f"Pair this {kind} with Linux?"
 elif ADDR_RE.match(host) and host != "00:00:00:00:00:00":
     print(f"It is currently paired with another computer ({host}); pairing here unpairs it there.")
@@ -173,5 +224,74 @@ set_feature(f"/dev/{node}", bytes([0x35, 0x01, 0x01]) + bytes.fromhex(adapter.re
 store_bond(adapter, addr, key)
 subprocess.run(["systemctl", "restart", "bluetooth"], check=True)  # bonds load only at startup
 
-print(f"Paired {addr} with {adapter}.")
-print("Unplug the cable to use it over Bluetooth.")
+# BlueZ accepts the device's own reconnects only once it knows the device's
+# services, and it learns them on a connection it opens itself. The device
+# refuses Bluetooth while the cable is in, so a transient unit is bound to its
+# USB device: it runs nothing while it waits, and when the device disappears
+# systemd stops it, which connects once; then the unit is collected. It runs as
+# the user who called sudo (connecting needs no root), one per device. Its
+# only inputs are the kernel's sysfs path and the validated address.
+devpath = os.path.realpath(f"/sys/class/hidraw/{node}")
+devunit = subprocess.run(["systemd-escape", "--path", "--suffix=device", devpath],
+                         capture_output=True, text=True, check=True).stdout.strip()
+
+# systemd only tracks devices udev tagged "systemd", which keyboards and mice
+# aren't. Tag this one device with a rule that exists only for a moment: udev
+# keeps a tag for the device's lifetime, so the unplug still reaches systemd.
+rule = "/run/udev/rules.d/90-omarchy-bluetooth-cable-pair.rules"
+if re.match(r"^hidraw[0-9]+$", node):
+    made_dir = not os.path.isdir(os.path.dirname(rule))
+    try:
+        os.makedirs(os.path.dirname(rule), exist_ok=True)
+        with open(rule, "w") as f:
+            f.write(f'SUBSYSTEM=="hidraw", KERNEL=="{node}", TAG+="systemd"\n')
+        subprocess.run(["udevadm", "control", "--reload"], check=True)
+        subprocess.run(["udevadm", "trigger", "--action=change", "--settle", devpath], check=True)
+    finally:
+        if os.path.exists(rule):
+            os.remove(rule)
+        if made_dir:
+            try:
+                os.rmdir(os.path.dirname(rule))
+            except OSError:
+                pass  # something else put a rule there meanwhile
+        subprocess.run(["udevadm", "control", "--reload"])
+unit = "omarchy-bluetooth-cable-pair-" + addr.replace(":", "")
+stop = f"{os.path.realpath(sys.argv[0])} --connect-after-unplug {devpath} {addr}"
+# Bound to the device: runs nothing while it waits; systemd stops it on the
+# unplug, and its stop command connects. systemd-run -p unescapes \x2d once.
+bound = devunit.replace("\\", "\\\\")
+bound_job = ["--service-type=oneshot", "-p", "RemainAfterExit=yes", "-p", f"BindsTo={bound}",
+             "-p", f"After={bound}", "-p", f"ExecStop={stop}", "/bin/true"]
+# Fallback when systemd doesn't see the device: a small process that waits for
+# the unplug, then connects.
+wait_job = ["/bin/sh", "-c", 'udevadm wait --removed "$1"; shift; exec "$@"', "sh", devpath,
+            *stop.split(" ")]
+
+
+def sees_device(scope):
+    """Whether this systemd instance tracks the device (binding needs that)."""
+    for _ in range(20):
+        state = subprocess.run(["systemctl", *scope, "show", "-p", "ActiveState", "--value", devunit],
+                               capture_output=True, text=True).stdout.strip()
+        if state == "active":
+            return True
+        time.sleep(0.1)
+    return False
+
+
+user = os.environ.get("SUDO_USER", "")
+scopes = ([["--user", f"--machine={user}@.host"]] if USER_RE.match(user) and user != "root" else []) + [[]]
+started = False
+for scope in scopes:  # your session first; system-wide only if there is none
+    subprocess.run(["systemctl", *scope, "stop", unit], capture_output=True)
+    job = bound_job if sees_device(scope) else wait_job
+    started = subprocess.run(["systemd-run", *scope, "--quiet", "--collect", f"--unit={unit}",
+                              "--description=Connect a cable-paired device once it is unplugged",
+                              *job], capture_output=True).returncode == 0
+    if started:
+        break
+if not started:
+    die(f"Paired, but couldn't watch for the unplug; after unplugging run: bluetoothctl connect {addr}")
+
+print("Paired with this computer. It switches to Bluetooth when you unplug the cable.")
