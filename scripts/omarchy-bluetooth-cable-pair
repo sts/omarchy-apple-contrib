@@ -1,25 +1,52 @@
 #!/usr/bin/python3 -I
 # omarchy:summary=Pair an Apple Magic Keyboard or Magic Mouse over Bluetooth through its cable, like on macOS
-# omarchy:examples=omarchy bluetooth cable pair
+# omarchy:examples=omarchy bluetooth cable pair | omarchy bluetooth cable pair pair | omarchy bluetooth cable pair off
 # omarchy:requires-sudo=true
-"""Run it and plug the keyboard's or mouse's cable in: it gets a Bluetooth
-pairing with this computer, the way macOS hands one over the cable. It writes
+"""Pair Apple Magic Keyboards and Mice over Bluetooth through their cable,
+the way macOS does.
+
+  omarchy-bluetooth-cable-pair          turn on automatic pairing (default)
+  omarchy-bluetooth-cable-pair off      turn it off again
+  omarchy-bluetooth-cable-pair status   show whether it is on
+  omarchy-bluetooth-cable-pair pair     pair one device by hand, with a question
+
+Pairing writes
 the adapter address and a fresh link key into the device's HID feature report
 0x35 and stores the same key in BlueZ. A transient systemd unit, bound to the
 USB device and running nothing, connects it once when you unplug it, so BlueZ
 learns its services; then the unit is gone.
 
+With automatic pairing on, plugging in is enough: a udev rule starts the
+pairing for a device that isn't paired with this computer yet, but only while
+your session is unlocked. `off` removes the rule and service again.
+
 The only thing taken from the device is its Bluetooth address, and only after
-you confirmed it; it must still match when the key is written.
+you confirmed it (or turned on automatic pairing); it must still match when the key is
+written.
 """
 import configparser, fcntl, glob, os, re, secrets, signal, subprocess, sys, time
 
 ADDR_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 SERIAL_RE = re.compile(r"^[A-Za-z0-9]{1,32}$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+NODE_RE = re.compile(r"^hidraw[0-9]+$")
 WAIT_SECONDS = 120
 # USB product IDs of the Apple devices that take a pairing over their cable.
 DEVICES = {"029F": "Magic Keyboard", "026C": "Magic Keyboard", "0269": "Magic Mouse"}
+AUTO_RULE = "/etc/udev/rules.d/90-omarchy-bluetooth-cable-pair.rules"
+AUTO_SERVICE = "/etc/systemd/system/omarchy-bluetooth-cable-pair@.service"
+USAGE = "Usage: omarchy-bluetooth-cable-pair [on|off|status|pair]"
+SELF = os.path.realpath(sys.argv[0])
+args = sys.argv[1:]
+if args[:1] == ["auto"]:  # older spelling: auto on|off|status
+    args = args[1:]
+if args == []:
+    args = ["on"]  # the default: turn on automatic pairing
 
+
+def die(msg):
+    print(msg, file=sys.stderr, flush=True)
+    sys.exit(1)
 
 
 def connected(addr):
@@ -29,8 +56,8 @@ def connected(addr):
 
 # The unit's stop command: systemd runs it when the USB device it is bound to
 # disappears (or at logout). Connect only if the device is really gone.
-if len(sys.argv) == 4 and sys.argv[1] == "--connect-after-unplug":
-    path, addr = sys.argv[2], sys.argv[3]
+if len(args) == 3 and args[0] == "--connect-after-unplug":
+    path, addr = args[1], args[2]
     if not ADDR_RE.match(addr) or not path.startswith("/sys/devices/") or os.path.exists(path):
         sys.exit(0)
     for _ in range(5):
@@ -43,20 +70,51 @@ if len(sys.argv) == 4 and sys.argv[1] == "--connect-after-unplug":
         time.sleep(1)
     sys.exit(0)
 
+if args == ["status"]:
+    on = os.path.exists(AUTO_RULE) and os.path.exists(AUTO_SERVICE)
+    print("Automatic pairing is " + ("on." if on else "off."))
+    sys.exit(0)
+
+if not (args in (["on"], ["off"], ["pair"])
+        or (len(args) == 2 and args[0] == "--auto" and NODE_RE.match(args[1]))):
+    sys.exit(USAGE)
 if os.geteuid() != 0:
-    os.execvp("sudo", ["sudo", "--", os.path.realpath(sys.argv[0]), *sys.argv[1:]])
-if len(sys.argv) != 1:
-    sys.exit("Usage: omarchy-bluetooth-cable-pair")
-
-# Ctrl-C quits quietly until the key is written; after that it waits for the
-# end, so the device and BlueZ never hold different keys.
-signal.signal(signal.SIGINT, lambda *_: (print(flush=True), os._exit(130)))
+    os.execvp("sudo", ["sudo", "--", SELF, *args])
 
 
-def die(msg):
-    print(msg, file=sys.stderr, flush=True)
-    sys.exit(1)
+# --- auto on / off -----------------------------------------------------------
 
+def reload_auto():
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["udevadm", "control", "--reload"], check=True)
+
+
+if args == ["on"]:
+    kernels = "|".join(f"0003:05AC:{pid}.*" for pid in DEVICES)
+    with open(AUTO_RULE, "w") as f:
+        f.write("# Written by omarchy-bluetooth-cable-pair; removed by its off command.\n"
+                f'SUBSYSTEM=="hidraw", KERNELS=="{kernels}", TAG+="systemd"\n'
+                f'ACTION=="add", SUBSYSTEM=="hidraw", KERNELS=="{kernels}", '
+                'ENV{SYSTEMD_WANTS}+="omarchy-bluetooth-cable-pair@%k.service"\n')
+    with open(AUTO_SERVICE, "w") as f:
+        f.write("# Written by omarchy-bluetooth-cable-pair; removed by its off command.\n"
+                "[Unit]\nDescription=Pair a plugged-in Apple keyboard or mouse over Bluetooth (%I)\n\n"
+                f"[Service]\nType=oneshot\nExecStart={SELF} --auto %I\n")
+    reload_auto()
+    print("Automatic pairing is on: plug in a Magic Keyboard or Magic Mouse while unlocked.\n"
+          "Turn it off with: omarchy-bluetooth-cable-pair off")
+    sys.exit(0)
+
+if args == ["off"]:
+    for path in (AUTO_RULE, AUTO_SERVICE):
+        if os.path.exists(path):
+            os.remove(path)
+    reload_auto()
+    print("Automatic pairing is off. Pair by hand with: omarchy-bluetooth-cable-pair pair")
+    sys.exit(0)
+
+
+# --- device access -----------------------------------------------------------
 
 def ioc(nr, n):  # _IOC(_IOC_READ|_IOC_WRITE, 'H', nr, n)
     return (3 << 30) | (n << 16) | (ord('H') << 8) | nr
@@ -111,7 +169,8 @@ def find_device():
     return None
 
 
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+def device_kind(node):
+    return DEVICES.get(os.path.basename(os.path.realpath(f"/sys/class/hidraw/{node}/device"))[10:14])
 
 
 def device_name(node):
@@ -123,8 +182,9 @@ def device_name(node):
     return "".join(c for c in raw.decode("utf-8", "replace") if c.isprintable())[:64].strip()
 
 
-def battery(hid):
+def battery(node):
     """'battery 82%, charging' from the kernel's power_supply for this device."""
+    hid = os.path.realpath(f"/sys/class/hidraw/{node}/device")
     for ps in glob.glob(f"{hid}/power_supply/*"):
         try:
             pct = int(open(f"{ps}/capacity").read())
@@ -135,6 +195,8 @@ def battery(hid):
     return ""
 
 
+# --- BlueZ ---------------------------------------------------------------------
+
 def adapter_address():
     out = subprocess.run(["bluetoothctl", "list"], capture_output=True, text=True).stdout
     lines = out.splitlines()
@@ -143,6 +205,20 @@ def adapter_address():
         if m and ADDR_RE.match(m.group(1)):
             return m.group(1)
     die("No Bluetooth controller found.")
+
+
+def paired_host(node):
+    """The adapter the device is paired with, from its report 0x35 (the key reads as zeros)."""
+    try:
+        host = ":".join(f"{b:02X}" for b in get_feature(f"/dev/{node}", 0x35)[3:9])
+    except OSError:
+        return ""
+    return host if ADDR_RE.match(host) and host != "00:00:00:00:00:00" else ""
+
+
+def has_key(adapter, addr):
+    info = f"/var/lib/bluetooth/{adapter}/{addr}/info"
+    return os.path.exists(info) and re.search(r"^Key=[0-9A-F]{32}$", open(info).read(), re.M) is not None
 
 
 def store_bond(adapter, kbd, key):
@@ -166,80 +242,27 @@ def store_bond(adapter, kbd, key):
     os.replace(tmp, f"{devdir}/info")
 
 
-if not usb_nodes():
-    print("Plug the cable into the Magic Keyboard or Magic Mouse…", flush=True)
-    for _ in range(WAIT_SECONDS):
-        time.sleep(1)
-        if usb_nodes():
-            time.sleep(1)  # let all of its interfaces appear
-            break
-    else:
-        die(f"Nothing plugged in after {WAIT_SECONDS}s.")
+def pair(node, addr, adapter):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # device and BlueZ must end up with the same key
+    # One pairing at a time (pair and the automatic service could overlap), so
+    # the key written to the device is the one BlueZ keeps. Locks the script
+    # file itself, so no lock file is left behind.
+    with open(SELF) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = secrets.token_bytes(16)
+        set_feature(f"/dev/{node}", bytes([0x35, 0x01, 0x01]) + bytes.fromhex(adapter.replace(':', '')) + key)
+        store_bond(adapter, addr, key)
+        subprocess.run(["systemctl", "restart", "bluetooth"], check=True)  # bonds load only at startup
 
-found = find_device()
-if not found:
-    die("The device didn't answer; unplug it, plug it in again and rerun.")
-node, addr, serial = found
-kind = DEVICES[os.path.basename(os.path.realpath(f"/sys/class/hidraw/{node}/device"))[10:14]]
 
-hid = os.path.realpath(f"/sys/class/hidraw/{node}/device")
-adapter = adapter_address()
-details = ", ".join(x for x in (addr, battery(hid)) if x)
-print(f"Found {device_name(node) or kind} ({details})")
+# --- connecting once the cable comes out ---------------------------------------
 
-# Which computer the device is paired with: its report 0x35 names that host's
-# adapter (the key itself reads back as zeros). Another system booted on this
-# machine, such as macOS, shares the adapter address, so BlueZ's stored key
-# is what says Linux holds the pairing.
-try:
-    host = ":".join(f"{b:02X}" for b in get_feature(f"/dev/{node}", 0x35)[3:9])
-except OSError:
-    host = ""
-has_key = os.path.exists(f"/var/lib/bluetooth/{adapter}/{addr}/info") and \
-    re.search(r"^Key=[0-9A-F]{32}$", open(f"/var/lib/bluetooth/{adapter}/{addr}/info").read(), re.M)
-if host == adapter and has_key:
-    question = "It is already paired with this computer. Repair?"
-elif host == adapter:
-    print("It remembers this computer, but Linux has no key for it (removed here, or paired from macOS).")
-    question = f"Pair this {kind} with Linux?"
-elif ADDR_RE.match(host) and host != "00:00:00:00:00:00":
-    print(f"It is currently paired with another computer ({host}); pairing here unpairs it there.")
-    question = f"Pair this {kind} with this computer?"
-else:
-    question = f"Pair this {kind} with this computer?"
-try:
-    answer = input(f"{question} [y/N] ")
-except EOFError:
-    answer = ""
-if not answer.strip().lower().startswith("y"):
-    sys.exit(1)
-
-# Still the same device on the same port as the one just confirmed?
-if identify(node) != (addr, serial):
-    die("The device changed while waiting; not pairing.")
-
-signal.signal(signal.SIGINT, signal.SIG_IGN)
-key = secrets.token_bytes(16)
-set_feature(f"/dev/{node}", bytes([0x35, 0x01, 0x01]) + bytes.fromhex(adapter.replace(':', '')) + key)
-store_bond(adapter, addr, key)
-subprocess.run(["systemctl", "restart", "bluetooth"], check=True)  # bonds load only at startup
-
-# BlueZ accepts the device's own reconnects only once it knows the device's
-# services, and it learns them on a connection it opens itself. The device
-# refuses Bluetooth while the cable is in, so a transient unit is bound to its
-# USB device: it runs nothing while it waits, and when the device disappears
-# systemd stops it, which connects once; then the unit is collected. It runs as
-# the user who called sudo (connecting needs no root), one per device. Its
-# only inputs are the kernel's sysfs path and the validated address.
-devpath = os.path.realpath(f"/sys/class/hidraw/{node}")
-devunit = subprocess.run(["systemd-escape", "--path", "--suffix=device", devpath],
-                         capture_output=True, text=True, check=True).stdout.strip()
-
-# systemd only tracks devices udev tagged "systemd", which keyboards and mice
-# aren't. Tag this one device with a rule that exists only for a moment: udev
-# keeps a tag for the device's lifetime, so the unplug still reaches systemd.
-rule = "/run/udev/rules.d/90-omarchy-bluetooth-cable-pair.rules"
-if re.match(r"^hidraw[0-9]+$", node):
+def tag_for_systemd(node, devpath):
+    """systemd only tracks devices udev tagged "systemd", which keyboards and mice
+    aren't (unless automatic pairing is on). Tag this one device with a rule that exists only
+    for a moment: udev keeps a tag for the device's lifetime, so the unplug still
+    reaches systemd."""
+    rule = "/run/udev/rules.d/90-omarchy-bluetooth-cable-pair.rules"
     made_dir = not os.path.isdir(os.path.dirname(rule))
     try:
         os.makedirs(os.path.dirname(rule), exist_ok=True)
@@ -256,42 +279,176 @@ if re.match(r"^hidraw[0-9]+$", node):
             except OSError:
                 pass  # something else put a rule there meanwhile
         subprocess.run(["udevadm", "control", "--reload"])
-unit = "omarchy-bluetooth-cable-pair-" + addr.replace(":", "")
-stop = f"{os.path.realpath(sys.argv[0])} --connect-after-unplug {devpath} {addr}"
-# Bound to the device: runs nothing while it waits; systemd stops it on the
-# unplug, and its stop command connects. systemd-run -p unescapes \x2d once.
-bound = devunit.replace("\\", "\\\\")
-bound_job = ["--service-type=oneshot", "-p", "RemainAfterExit=yes", "-p", f"BindsTo={bound}",
-             "-p", f"After={bound}", "-p", f"ExecStop={stop}", "/bin/true"]
-# Fallback when systemd doesn't see the device: a small process that waits for
-# the unplug, then connects.
-wait_job = ["/bin/sh", "-c", 'udevadm wait --removed "$1"; shift; exec "$@"', "sh", devpath,
-            *stop.split(" ")]
 
 
-def sees_device(scope):
-    """Whether this systemd instance tracks the device (binding needs that)."""
-    for _ in range(20):
-        state = subprocess.run(["systemctl", *scope, "show", "-p", "ActiveState", "--value", devunit],
-                               capture_output=True, text=True).stdout.strip()
-        if state == "active":
+def connect_on_unplug(node, addr, user):
+    """BlueZ accepts the device's own reconnects only once it knows the device's
+    services, and it learns them on a connection it opens itself. The device
+    refuses Bluetooth while the cable is in, so a transient unit is bound to its
+    USB device: it runs nothing while it waits, and when the device disappears
+    systemd stops it, which connects once; then the unit is collected. It runs
+    as the given user (connecting needs no root), one per device. Its only
+    inputs are the kernel's sysfs path and the validated address."""
+    devpath = os.path.realpath(f"/sys/class/hidraw/{node}")
+    devunit = subprocess.run(["systemd-escape", "--path", "--suffix=device", devpath],
+                             capture_output=True, text=True, check=True).stdout.strip()
+    if not os.path.exists(AUTO_RULE):  # with automatic pairing on, the rule already tags it
+        tag_for_systemd(node, devpath)
+
+    unit = "omarchy-bluetooth-cable-pair-" + addr.replace(":", "")
+    stop = f"{SELF} --connect-after-unplug {devpath} {addr}"
+    bound = devunit.replace("\\", "\\\\")  # systemd-run -p unescapes \x2d once
+    bound_job = ["--service-type=oneshot", "-p", "RemainAfterExit=yes", "-p", f"BindsTo={bound}",
+                 "-p", f"After={bound}", "-p", f"ExecStop={stop}", "/bin/true"]
+    # Fallback when systemd doesn't see the device: a small process that waits
+    # for the unplug, then connects.
+    wait_job = ["/bin/sh", "-c", 'udevadm wait --removed "$1"; shift; exec "$@"', "sh", devpath,
+                *stop.split(" ")]
+
+    def sees_device(scope):
+        for _ in range(20):
+            state = subprocess.run(["systemctl", *scope, "show", "-p", "ActiveState", "--value", devunit],
+                                   capture_output=True, text=True).stdout.strip()
+            if state == "active":
+                return True
+            time.sleep(0.1)
+        return False
+
+    scopes = ([["--user", f"--machine={user}@.host"]] if user and USER_RE.match(user) and user != "root" else []) + [[]]
+    for scope in scopes:  # the user's session first; system-wide only if there is none
+        subprocess.run(["systemctl", *scope, "stop", unit], capture_output=True)
+        job = bound_job if sees_device(scope) else wait_job
+        if subprocess.run(["systemd-run", *scope, "--quiet", "--collect", f"--unit={unit}",
+                           "--description=Connect a cable-paired device once it is unplugged",
+                           *job], capture_output=True).returncode == 0:
             return True
-        time.sleep(0.1)
     return False
 
 
-user = os.environ.get("SUDO_USER", "")
-scopes = ([["--user", f"--machine={user}@.host"]] if USER_RE.match(user) and user != "root" else []) + [[]]
-started = False
-for scope in scopes:  # your session first; system-wide only if there is none
-    subprocess.run(["systemctl", *scope, "stop", unit], capture_output=True)
-    job = bound_job if sees_device(scope) else wait_job
-    started = subprocess.run(["systemd-run", *scope, "--quiet", "--collect", f"--unit={unit}",
-                              "--description=Connect a cable-paired device once it is unplugged",
-                              *job], capture_output=True).returncode == 0
-    if started:
-        break
-if not started:
-    die(f"Paired, but couldn't watch for the unplug; after unplugging run: bluetoothctl connect {addr}")
+# --- the user's session --------------------------------------------------------
 
+def session_user():
+    """(name, uid) of the active local graphical session, or None."""
+    out = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        sid = line.split()[0] if line.split() else ""
+        props = dict(l.split("=", 1) for l in subprocess.run(
+            ["loginctl", "show-session", sid, "-p", "Name", "-p", "User", "-p", "Active",
+             "-p", "Remote", "-p", "Type", "-p", "Class"],
+            capture_output=True, text=True).stdout.splitlines() if "=" in l)
+        if (props.get("Active") == "yes" and props.get("Remote") == "no" and props.get("Class") == "user"
+                and props.get("Type") in ("wayland", "x11") and USER_RE.match(props.get("Name", ""))
+                and props.get("User", "").isdigit()):
+            return props["Name"], int(props["User"])
+    return None
+
+
+def as_user(user, uid, cmd, timeout=5):
+    env = ["env", "-i", f"HOME={os.path.expanduser('~' + user)}", f"USER={user}",
+           f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus",
+           "OMARCHY_PATH=/usr/share/omarchy", "PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin"]
+    try:
+        return subprocess.run(["runuser", "-u", user, "--", *env, *cmd],
+                              capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def unlocked(user, uid):
+    # Only an explicit "false" counts as unlocked; errors count as locked.
+    return as_user(user, uid, ["omarchy-shell", "lock", "isLocked"]) == "false"
+
+
+def notify(user, uid, title, body):
+    as_user(user, uid, ["notify-send", "--app-name=Bluetooth", title, body])
+
+
+# --- auto: started by udev for each hidraw node of a plugged-in device ---------
+
+if args and args[0] == "--auto":
+    node = args[1]
+    found = identify(node)
+    if not found:
+        time.sleep(1)  # just plugged in: give it a moment, then ask once more
+        found = identify(node)
+    if not found:
+        sys.exit(0)  # not the pairing interface
+    addr, serial = found
+    kind = device_kind(node)
+    adapter = adapter_address()
+    host = paired_host(node)
+    if host == adapter and has_key(adapter, addr):
+        sys.exit(0)  # already paired here: just charging
+    session = session_user()
+    if not session:
+        print(f"{kind} {addr} plugged in, but nobody is logged in; not pairing.")
+        sys.exit(0)
+    user, uid = session
+    name = device_name(node) or kind
+    if host and host != adapter:
+        notify(user, uid, f"{name} is paired with another computer",
+               "Run omarchy-bluetooth-cable-pair to pair it with this one instead.")
+        sys.exit(0)
+    if not unlocked(user, uid) or identify(node) != (addr, serial):
+        print(f"{kind} {addr} plugged in while locked (or it changed); not pairing.")
+        sys.exit(0)
+    pair(node, addr, adapter)
+    connect_on_unplug(node, addr, user)
+    print(f"Paired {kind} {addr} with {adapter}.")
+    notify(user, uid, f"{name} paired", "It switches to Bluetooth when you unplug the cable.")
+    sys.exit(0)
+
+
+# --- interactive ---------------------------------------------------------------
+
+# Ctrl-C quits quietly until the key is written.
+signal.signal(signal.SIGINT, lambda *_: (print(flush=True), os._exit(130)))
+
+if not usb_nodes():
+    print("Plug the cable into the Magic Keyboard or Magic Mouse…", flush=True)
+    for _ in range(WAIT_SECONDS):
+        time.sleep(1)
+        if usb_nodes():
+            time.sleep(1)  # let all of its interfaces appear
+            break
+    else:
+        die(f"Nothing plugged in after {WAIT_SECONDS}s.")
+
+found = find_device()
+if not found:
+    die("The device didn't answer; unplug it, plug it in again and rerun.")
+node, addr, serial = found
+kind = device_kind(node)
+adapter = adapter_address()
+details = ", ".join(x for x in (addr, battery(node)) if x)
+print(f"Found {device_name(node) or kind} ({details})")
+
+# Which computer the device is paired with. Another system booted on this
+# machine, such as macOS, shares the adapter address, so BlueZ's stored key is
+# what says Linux holds the pairing.
+host = paired_host(node)
+if host == adapter and has_key(adapter, addr):
+    question = "It is already paired with this computer. Repair?"
+elif host == adapter:
+    print("It remembers this computer, but Linux has no key for it (removed here, or paired from macOS).")
+    question = f"Pair this {kind} with Linux?"
+elif host:
+    print(f"It is currently paired with another computer ({host}); pairing here unpairs it there.")
+    question = f"Pair this {kind} with this computer?"
+else:
+    question = f"Pair this {kind} with this computer?"
+try:
+    answer = input(f"{question} [y/N] ")
+except EOFError:
+    answer = ""
+if not answer.strip().lower().startswith("y"):
+    sys.exit(1)
+
+# Still the same device on the same port as the one just confirmed?
+if identify(node) != (addr, serial):
+    die("The device changed while waiting; not pairing.")
+
+pair(node, addr, adapter)
+if not connect_on_unplug(node, addr, os.environ.get("SUDO_USER", "")):
+    die(f"Paired, but couldn't watch for the unplug; after unplugging run: bluetoothctl connect {addr}")
 print("Paired with this computer. It switches to Bluetooth when you unplug the cable.")

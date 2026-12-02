@@ -10,12 +10,21 @@ Pairs an Apple Magic Keyboard or Magic Mouse over Bluetooth by plugging in its
 USB cable, the way macOS does — no pairing mode, no Bluetooth menu.
 
 ```
-omarchy-bluetooth-cable-pair
+omarchy-bluetooth-cable-pair          # turn on automatic pairing (default)
+omarchy-bluetooth-cable-pair off      # turn it off; removes the rule and service
+omarchy-bluetooth-cable-pair status   # show whether it is on
+omarchy-bluetooth-cable-pair pair     # pair one device by hand, with a question
 ```
 
-Run it, plug the device in, confirm. Keep the cable in as long as you like: when
-you unplug it, it connects right away so BlueZ learns its services. After that
-the device reconnects on its own. Pair the next device by running it again.
+With automatic pairing on, plugging in a Magic Keyboard or Magic Mouse that
+isn't paired with this computer pairs it and shows a notification. It only pairs
+while your session is unlocked, never re-pairs a device that is already paired
+here (so charging changes nothing), and only notifies, without pairing, when the
+device belongs to another computer.
+
+Keep the cable in as long as you like: when you unplug it, the device is
+connected right away so BlueZ learns its services. After that it reconnects on
+its own.
 
 **How it works:** reads the device's Bluetooth address from HID feature report
 `0x34`, writes `35 01 01` + the adapter address + a fresh 16-byte link key to
@@ -39,9 +48,11 @@ sudo install -Dm755 scripts/omarchy-bluetooth-cable-pair /usr/local/bin/
 ```
 
 **Security:**
-- It only runs when you start it, and asks before writing anything. The unit it
-  leaves while the cable is in runs no process, belongs to you, not root, and is
-  gone after the unplug, at logout or at reboot.
+- `pair` asks before writing anything. With automatic pairing on, plugging in
+  counts as the confirmation, as on macOS, but only while the screen is
+  unlocked; if the lock state can't be read, it doesn't pair.
+- The unit it leaves while the cable is in runs no process, belongs to you, not
+  root, and is gone after the unplug, at logout or at reboot.
 - The only value it stores from the device is the Bluetooth address, after
   checking its format. The device's name is shown with control characters
   removed, and never written anywhere.
